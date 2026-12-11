@@ -17,6 +17,12 @@ from app.services import audit_service, killswitch_service
 router = APIRouter(prefix="/system", tags=["system"])
 
 
+@router.get("/health", summary="Verificación de salud del sistema")
+async def system_health_endpoint() -> dict[str, str]:
+    """Endpoint de salud del módulo de sistema (/api/v1/system/health)."""
+    return {"status": "ok"}
+
+
 def _verify_admin_key(x_admin_key: str | None = Header(default=None)) -> None:
     expected = get_settings().ADMIN_KILLSWITCH_KEY
     if not expected:

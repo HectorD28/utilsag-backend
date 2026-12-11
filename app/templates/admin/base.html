@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ page_title }} — utilsag•ai</title>
+  <link rel="stylesheet" href="/static/css/admin_figma.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a href="/admin" class="brand">
+        <div class="brand-bars" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">utilsag<span class="brand-dot">•</span>ai</div>
+          <div class="brand-sub">INVENTORY INTELLIGENCE</div>
+        </div>
+      </a>
+
+      <div class="nav-section-label">OPERACIÓN</div>
+      <nav class="nav-list">
+        <a href="/admin" class="nav-item {% if active_nav == 'overview' %}active{% endif %}">
+          <span class="nav-item-left"><span>▦</span><span>Vista general</span></span>
+        </a>
+        <a href="/admin/inventario" class="nav-item {% if active_nav == 'inventario' %}active{% endif %}">
+          <span class="nav-item-left"><span>◫</span><span>Inventario</span></span>
+        </a>
+        <a href="/admin/trazabilidad" class="nav-item {% if active_nav == 'trazabilidad' %}active{% endif %}">
+          <span class="nav-item-left"><span>⇄</span><span>Trazabilidad</span></span>
+          <span class="nav-badge">{{ nav_movimientos_count }}</span>
+        </a>
+        <a href="/admin/reportes" class="nav-item {% if active_nav == 'reportes' %}active{% endif %}">
+          <span class="nav-item-left"><span>▤</span><span>Reportes USGOM</span></span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-box">
+          <div class="status-row">
+            <div class="status-indicator">
+              <span class="pulse-dot {% if killswitch_active %}paused{% endif %}"></span>
+              <span>{% if killswitch_active %}Operación en pausa{% else %}Sistema operativo{% endif %}</span>
+            </div>
+            <button type="button" onclick="openServiceModal()" style="background:none; border:none; color:#7e939c; font-size:0.72rem; cursor:pointer; padding:2px 4px;" title="Control de operación">
+              ⚙
+            </button>
+          </div>
+        </div>
+
+        <div class="user-card">
+          <div class="user-meta">
+            <div class="avatar">JS</div>
+            <div>
+              <div class="user-name">Jefatura de Soporte</div>
+              <div class="user-role">{{ admin_user }}</div>
+            </div>
+          </div>
+          <a href="/admin/logout" class="logout-link" title="Cerrar sesión">Salir</a>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div>
+          <h1 class="page-title">{{ page_title }}</h1>
+          <p class="page-sub">{{ page_subtitle }}</p>
+        </div>
+        <div class="topbar-actions">
+          <form class="search-form" method="get" action="/admin/inventario">
+            <input class="search-input" type="search" name="q" value="{{ search_q or '' }}" placeholder="Buscar activo, serial..." />
+          </form>
+          {% block topbar_cta %}
+          <button type="button" class="btn btn-lime" onclick="openFallbackModal()">
+            + Registrar traslado manual
+          </button>
+          {% endblock %}
+        </div>
+      </header>
+
+      <main class="content-wrap">
+        {% if flash_ok %}
+        <div class="flash ok">✅ {{ flash_ok }}</div>
+        {% endif %}
+        {% if flash_err %}
+        <div class="flash err">⚠️ {{ flash_err }}</div>
+        {% endif %}
+
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal Registro Manual de Traslado -->
+  <div id="fallbackModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="panel-head">
+        <div>
+          <h3 class="panel-title">Registrar traslado manual</h3>
+          <p class="panel-sub">Registra el movimiento de un activo directamente desde el panel de gestión</p>
+        </div>
+        <button type="button" class="btn btn-outline" onclick="closeFallbackModal()">✕</button>
+      </div>
+      <form method="post" action="/admin/fallback">
+        <div class="form-field">
+          <label for="fb_codigo">Código del activo o componente (ej. CMP-00003)</label>
+          <input id="fb_codigo" name="codigo_pieza" type="text" required placeholder="CMP-00003" />
+        </div>
+        <div class="form-field">
+          <label for="fb_destino">Ubicación de destino</label>
+          <select id="fb_destino" name="destino_id" required>
+            {% for lab in all_labs %}
+            <option value="{{ lab.id }}">{{ lab.nombre }}{% if lab.es_almacen %} (Almacén){% endif %}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="fb_tecnico">Técnico responsable</label>
+          <select id="fb_tecnico" name="tecnico_id" required>
+            {% for tec in all_tecnicos %}
+            <option value="{{ tec.id }}">{{ tec.nombres }} {{ tec.apellidos }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="fb_motivo">Motivo del traslado</label>
+          <textarea id="fb_motivo" name="motivo" rows="3" required minlength="3" placeholder="Ej. Reemplazo por falla, mantenimiento o redistribución entre laboratorios"></textarea>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:16px;">
+          <button type="button" class="btn btn-outline" onclick="closeFallbackModal()">Cancelar</button>
+          <button type="submit" class="btn btn-lime">Confirmar traslado</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal Protegido de Control de Operación -->
+  <div id="serviceModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="panel-head">
+        <div>
+          <h3 class="panel-title">Control de operación del servicio</h3>
+          <p class="panel-sub">
+            Estado actual:
+            <strong>{% if killswitch_active %}En pausa{% else %}Operativo{% endif %}</strong>
+          </p>
+        </div>
+        <button type="button" class="btn btn-outline" onclick="closeServiceModal()">✕</button>
+      </div>
+
+      {% if not killswitch_active %}
+      <p style="font-size:0.86rem; color:#4b5c63; margin:0 0 14px; line-height:1.5;">
+        Pausar el servicio detendrá temporalmente las consultas y registros desde el asistente móvil.
+        Esta acción queda registrada en el historial de control.
+      </p>
+      <form method="post" action="/admin/killswitch/toggle">
+        <input type="hidden" name="next_url" value="{{ request.url.path }}" />
+        <label style="display:flex; align-items:flex-start; gap:8px; font-size:0.83rem; color:#142027; margin-bottom:16px; cursor:pointer;">
+          <input id="confirmPauseChk" type="checkbox" onchange="document.getElementById('confirmPauseBtn').disabled = !this.checked;" style="margin-top:3px;" />
+          <span>Confirmo que deseo pausar temporalmente la operación del asistente.</span>
+        </label>
+        <div style="display:flex; justify-content:flex-end; gap:10px;">
+          <button type="button" class="btn btn-outline" onclick="closeServiceModal()">Cancelar</button>
+          <button id="confirmPauseBtn" type="submit" class="btn btn-dark" disabled style="background:#b93d37;">
+            Confirmar pausa
+          </button>
+        </div>
+      </form>
+      {% else %}
+      <p style="font-size:0.86rem; color:#4b5c63; margin:0 0 16px; line-height:1.5;">
+        El asistente se encuentra detenido temporalmente. Puedes restablecer la atención normal en cualquier momento.
+      </p>
+      <form method="post" action="/admin/killswitch/toggle" style="display:flex; justify-content:flex-end; gap:10px;">
+        <input type="hidden" name="next_url" value="{{ request.url.path }}" />
+        <button type="button" class="btn btn-outline" onclick="closeServiceModal()">Cerrar</button>
+        <button type="submit" class="btn btn-lime">Reanudar operación</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+
+  <script>
+    function openFallbackModal() {
+      document.getElementById("fallbackModal").classList.add("open");
+    }
+    function closeFallbackModal() {
+      document.getElementById("fallbackModal").classList.remove("open");
+    }
+    function openServiceModal() {
+      const chk = document.getElementById("confirmPauseChk");
+      const btn = document.getElementById("confirmPauseBtn");
+      if (chk && btn) { chk.checked = false; btn.disabled = true; }
+      document.getElementById("serviceModal").classList.add("open");
+    }
+    function closeServiceModal() {
+      document.getElementById("serviceModal").classList.remove("open");
+    }
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>
+

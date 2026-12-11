@@ -1,6 +1,7 @@
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.enums import EstadoComponente, EstadoEquipo, TipoMovimiento
 
@@ -9,6 +10,7 @@ class StockComponenteItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    codigo_origen: str | None = None
     tipo: str
     descripcion: str
     estado: EstadoComponente
@@ -37,6 +39,7 @@ class ComponenteEquipoItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    codigo_origen: str | None = None
     tipo: str
     descripcion: str
     estado: EstadoComponente | None = None
@@ -79,6 +82,20 @@ class ConsultarHistorialEquipoResponse(BaseModel):
     historial_movimientos: list[MovimientoEquipoItem]
 
 
+class ConsultarComponenteResponse(BaseModel):
+    componente: StockComponenteItem
+    equipo: EquipoDetalle | None = None
+    historial_movimientos: list[MovimientoEquipoItem]
+
+
+class LaboratorioItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    nombre: str
+    es_almacen: bool = False
+
+
 class RegistrarMovimientoRequest(BaseModel):
     id_pieza: int = Field(..., gt=0, description="ID del componente a trasladar")
     origen_id: int = Field(..., gt=0, description="ID del laboratorio origen actual")
@@ -99,10 +116,16 @@ class RegistrarMovimientoRequest(BaseModel):
     )
     origen_canal: str = Field(default="API", min_length=2, max_length=30)
     actor_externo: str | None = Field(default=None, max_length=100)
+    idempotency_key: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Token único de confirmación HITL para evitar registros duplicados",
+    )
 
 
 class RegistrarMovimientoResponse(BaseModel):
     movimiento_id: int
+    asiento_id: str | None = None
     componente_id: int
     tipo_movimiento: TipoMovimiento
     estado_componente: EstadoComponente
@@ -142,4 +165,74 @@ class RegistrarBajaComponenteResponse(BaseModel):
     fecha_baja: datetime | None = None
     audit_log_id: int
     mensaje: str
+
+
+class RegistrarBajaRequest(BaseModel):
+    componente_id: int | None = Field(default=None, gt=0)
+    equipo_id: int | None = Field(default=None, gt=0)
+    tecnico_id: int = Field(..., gt=0, description="ID del técnico responsable")
+    motivo_falla: str = Field(
+        ...,
+        min_length=5,
+        max_length=1000,
+        description="Diagnóstico o motivo técnico de falla",
+    )
+    evidencia_foto_ref: str = Field(
+        ...,
+        min_length=3,
+        max_length=255,
+        description="Ruta o referencia obligatoria de la foto de evidencia",
+    )
+    idempotency_key: str | None = Field(default=None, max_length=100)
+    origen_canal: str = Field(default="TELEGRAM_BOT", min_length=2, max_length=30)
+    actor_externo: str | None = Field(default=None, max_length=100)
+
+    @field_validator("motivo_falla", "evidencia_foto_ref", mode="before")
+    @classmethod
+    def _strip_strings(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @model_validator(mode="after")
+    def _validate_xor_target(self) -> "RegistrarBajaRequest":
+        has_comp = self.componente_id is not None
+        has_eq = self.equipo_id is not None
+        if has_comp == has_eq:
+            raise ValueError(
+                "Debe especificarse exactamente uno de componente_id o equipo_id (chk_baja_target)."
+            )
+        return self
+
+
+class RegistrarBajaResponse(BaseModel):
+    baja_id: int
+    asiento_id: str
+    activo_codigo: str
+    nuevo_estado: str
+    fecha_baja: datetime
+    audit_log_id: int
+
+
+class SubirEvidenciaRequest(BaseModel):
+    imagen_base64: str = Field(..., min_length=20)
+    filename: str = Field(default="evidencia.jpg", max_length=120)
+
+
+class SubirEvidenciaResponse(BaseModel):
+    evidencia_foto_ref: str
+    sha256_short: str
+    bytes_size: int
+
+
+class BorradorUSGOMRequest(BaseModel):
+    baja_id: int = Field(..., gt=0)
+
+
+class BorradorUSGOMResponse(BaseModel):
+    baja_id: int
+    asiento_id: str
+    activo_codigo: str
+    normativa: str
+    borrador_texto: str
 

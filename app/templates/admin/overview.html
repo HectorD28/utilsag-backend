@@ -1,0 +1,140 @@
+{% extends "admin/base.html" %}
+
+{% block content %}
+<section class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Activos registrados</div>
+    <div class="kpi-value">{{ "{:,}".format(kpis.total_activos) }}</div>
+    <div class="kpi-foot"><span class="dot lime"></span> {{ kpis.total_equipos }} equipos · {{ kpis.total_componentes }} componentes</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Operativos</div>
+    <div class="kpi-value">{{ "{:,}".format(kpis.operativos) }}</div>
+    <div class="kpi-foot"><span class="dot green"></span> {{ kpis.pct_operativos }}% del inventario total</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">En revisión</div>
+    <div class="kpi-value">{{ "{:,}".format(kpis.en_revision) }}</div>
+    <div class="kpi-foot"><span class="dot amber"></span> Equipos en mantenimiento</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Bajas este mes / Defectuosos</div>
+    <div class="kpi-value">{{ "{:,}".format(kpis.bajas_total) }}</div>
+    <div class="kpi-foot"><span class="dot red"></span> {{ kpis.defectuosos }} componentes defectuosos</div>
+  </div>
+</section>
+
+<section class="grid-2">
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Estado del inventario</h2>
+        <p class="panel-sub">Distribución operativa en tiempo real (FISI–UNMSM)</p>
+      </div>
+      <span class="badge badge-lime">{{ kpis.pct_operativos }}% operativo</span>
+    </div>
+
+    <svg viewBox="0 0 560 190" style="width:100%; height:190px; display:block;" aria-label="Gráfico de área estado del inventario">
+      <defs>
+        <linearGradient id="limeArea" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#9bb938" stop-opacity="0.45" />
+          <stop offset="100%" stop-color="#9bb938" stop-opacity="0.03" />
+        </linearGradient>
+      </defs>
+      <line x1="20" y1="35" x2="540" y2="35" stroke="#edf1ec" stroke-dasharray="4 4" />
+      <line x1="20" y1="85" x2="540" y2="85" stroke="#edf1ec" stroke-dasharray="4 4" />
+      <line x1="20" y1="135" x2="540" y2="135" stroke="#edf1ec" stroke-dasharray="4 4" />
+      <path d="M20,165 L20,{{ chart.y1 }} C120,{{ chart.y1 }} 160,{{ chart.y2 }} 270,{{ chart.y2 }} C380,{{ chart.y2 }} 430,{{ chart.y3 }} 540,{{ chart.y3 }} L540,165 Z" fill="url(#limeArea)" />
+      <path d="M20,{{ chart.y1 }} C120,{{ chart.y1 }} 160,{{ chart.y2 }} 270,{{ chart.y2 }} C380,{{ chart.y2 }} 430,{{ chart.y3 }} 540,{{ chart.y3 }}" fill="none" stroke="#9bb938" stroke-width="3" stroke-linecap="round" />
+      <circle cx="20" cy="{{ chart.y1 }}" r="4.5" fill="#819c25" />
+      <circle cx="270" cy="{{ chart.y2 }}" r="4.5" fill="#819c25" />
+      <circle cx="540" cy="{{ chart.y3 }}" r="4.5" fill="#819c25" />
+      <text x="20" y="183" fill="#718087" font-size="11">Operativos</text>
+      <text x="242" y="183" fill="#718087" font-size="11">En revisión</text>
+      <text x="455" y="183" fill="#718087" font-size="11">Defectuoso / Baja</text>
+    </svg>
+
+    <div class="legend-row">
+      <span class="legend-item"><span class="dot green"></span> Operativos: <strong>{{ kpis.pct_operativos }}%</strong></span>
+      <span class="legend-item"><span class="dot amber"></span> En revisión: <strong>{{ kpis.pct_revision }}%</strong></span>
+      <span class="legend-item"><span class="dot red"></span> Defectuoso/Baja: <strong>{{ kpis.pct_baja }}%</strong></span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Stock crítico</h2>
+        <p class="panel-sub">Menor disponibilidad en Almacén</p>
+      </div>
+      <span class="badge badge-amber">Almacén</span>
+    </div>
+
+    <div class="stock-list">
+      {% for item in critical_stock %}
+      <div>
+        <div class="stock-row-head">
+          <span>{{ item.tipo }}</span>
+          <span>{{ item.disponible }} disp.</span>
+        </div>
+        <div class="bar-track">
+          <div class="bar-fill {% if item.disponible <= 2 %}low{% elif item.disponible <= 6 %}mid{% endif %}" style="width: {{ item.pct }}%;"></div>
+        </div>
+      </div>
+      {% else %}
+      <p style="font-size:0.85rem; color:#718087;">Sin registros de componentes en Almacén.</p>
+      {% endfor %}
+    </div>
+
+    <div style="margin-top:18px;">
+      <a href="/admin/inventario" class="btn btn-outline" style="width:100%; justify-content:center;">
+        Ver inventario completo →
+      </a>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <h2 class="panel-title">Movimientos recientes</h2>
+      <p class="panel-sub">Últimos traslados registrados por el equipo de soporte</p>
+    </div>
+    <a href="/admin/trazabilidad" class="btn btn-outline">Ver trazabilidad completa</a>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Asiento</th>
+          <th>Activo</th>
+          <th>Origen → Destino</th>
+          <th>Técnico</th>
+          <th>Fecha</th>
+          <th>Tipo</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for m in recent_movs %}
+        <tr>
+          <td><span class="code-chip">#{{ m.asiento_id }}</span></td>
+          <td><strong>{{ m.activo_codigo }}</strong><div style="font-size:0.76rem; color:#718087;">{{ m.activo_desc }}</div></td>
+          <td>{{ m.lab_origen }} → <strong>{{ m.lab_destino }}</strong></td>
+          <td><span class="mini-avatar">{{ m.tecnico_iniciales }}</span>{{ m.tecnico_nombre }}</td>
+          <td style="color:#718087;">{{ m.fecha_str }}</td>
+          <td><span class="badge badge-blue">{{ m.tipo_movimiento }}</span></td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="6" style="text-align:center; color:#718087; padding:24px;">
+            Aún no hay movimientos registrados. Usa Telegram o el botón <strong>+ Registrar traslado manual</strong>.
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+

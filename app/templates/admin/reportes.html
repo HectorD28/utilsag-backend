@@ -1,0 +1,172 @@
+{% extends "admin/base.html" %}
+
+{% block topbar_cta %}
+<button type="button" class="btn btn-lime" onclick="openFirstDraft()">
+  ✨ Generar nuevo borrador
+</button>
+{% endblock %}
+
+{% block content %}
+<section class="ai-banner">
+  <div>
+    <div class="ai-pill">✨ UTILSAG AI</div>
+    <h2>Generador de actas USGOM</h2>
+    <p>
+      Prepara borradores técnicos preliminares conforme a la Directiva N.° 0006-2021-EF/54.01 (RAEE / falla técnica).
+      Ningún borrador ejecuta baja patrimonial definitiva en SIGA/SBN.
+    </p>
+  </div>
+  <button type="button" class="btn btn-lime" onclick="openFirstDraft()">
+    ✨ Generar nuevo borrador
+  </button>
+</section>
+
+<section class="grid-2-equal">
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Borradores y bajas técnicas recientes</h2>
+        <p class="panel-sub">Reportes de falla con sustento técnico interno</p>
+      </div>
+      <span class="badge badge-amber">{{ bajas|length }} recientes</span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Asiento</th>
+            <th>Activo / Diagnóstico</th>
+            <th>Estado</th>
+            <th>Acción</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for b in bajas %}
+          <tr>
+            <td><span class="code-chip">{{ b.asiento_id }}</span></td>
+            <td>
+              <strong>{{ b.activo_codigo }}</strong>
+              <div style="font-size:0.76rem; color:#718087;">{{ b.motivo_falla }}</div>
+              {% if b.evidencia_url %}
+              <div style="margin-top:4px;">
+                <a href="{{ b.evidencia_url }}" target="_blank" style="font-size:0.75rem; color:#2d55a6; font-weight:600;">📎 Ver foto de evidencia</a>
+              </div>
+              {% endif %}
+            </td>
+            <td>
+              {% if b.estado_label == 'Finalizado' %}
+                <span class="badge badge-green">Finalizado</span>
+              {% else %}
+                <span class="badge badge-amber">En revisión</span>
+              {% endif %}
+            </td>
+            <td>
+              <button type="button" class="btn btn-outline" style="padding:6px 10px; font-size:0.78rem;" onclick="loadUsgomDraft({{ b.baja_id }})">
+                📄 Ver borrador
+              </button>
+            </td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="4" style="text-align:center; color:#718087; padding:24px;">
+              No hay bajas técnicas registradas.
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Listos para tramitar</h2>
+        <p class="panel-sub">Activos clasificados internamente como DEFECTUOSO</p>
+      </div>
+      <span class="badge badge-red">Pendiente USGOM</span>
+    </div>
+
+    <div style="font-family:'Manrope',sans-serif; font-size:3rem; font-weight:800; color:#142027; margin:8px 0 12px;">
+      {{ defectuosos_count }}
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:8px; font-size:0.86rem; color:#142027; margin-bottom:18px;">
+      <div>✓ <strong>Diagnóstico técnico</strong> validado por soporte</div>
+      <div>✓ <strong>Motivo de desincorporación</strong> (RAEE / falla crítica)</div>
+      <div>✓ <strong>Técnico responsable</strong> registrado y verificado</div>
+    </div>
+
+    <button type="button" class="btn btn-lime" style="width:100%; justify-content:center;" onclick="openFirstDraft()">
+      Preparar acta USGOM
+    </button>
+  </div>
+</section>
+
+<!-- Modal Borrador USGOM -->
+<div id="usgomModal" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="panel-head">
+      <div>
+        <h3 class="panel-title">📄 Borrador Preliminar USGOM</h3>
+        <p class="panel-sub">No constituye baja patrimonial oficial en SIGA/SBN</p>
+      </div>
+      <button type="button" class="btn btn-outline" onclick="closeUsgomModal()">✕</button>
+    </div>
+    <div id="usgomDraftBox" class="draft-box">Cargando borrador...</div>
+    <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:14px;">
+      <button type="button" class="btn btn-outline" onclick="copyDraft()">📋 Copiar texto</button>
+      <button type="button" class="btn btn-dark" onclick="closeUsgomModal()">Cerrar</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const firstBajaId = {{ bajas[0].baja_id if bajas else 'null' }};
+
+  function closeUsgomModal() {
+    document.getElementById("usgomModal").classList.remove("open");
+  }
+
+  function openFirstDraft() {
+    if (firstBajaId) {
+      loadUsgomDraft(firstBajaId);
+    } else {
+      alert("No hay bajas técnicas registradas para generar un borrador.");
+    }
+  }
+
+  async function loadUsgomDraft(bajaId) {
+    const modal = document.getElementById("usgomModal");
+    const box = document.getElementById("usgomDraftBox");
+    box.textContent = "⏳ Generando borrador técnico USGOM...";
+    modal.classList.add("open");
+    try {
+      const resp = await fetch("/api/v1/tools/borrador-usgom", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ baja_id: bajaId }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        box.textContent = "⚠️ " + (data.detail || "No se pudo generar el borrador.");
+        return;
+      }
+      box.textContent = data.borrador_texto;
+    } catch (e) {
+      box.textContent = "⚠️ Error de conexión al generar el borrador.";
+    }
+  }
+
+  function copyDraft() {
+    const text = document.getElementById("usgomDraftBox").textContent;
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(text);
+    }
+  }
+</script>
+{% endblock %}
+

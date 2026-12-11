@@ -1,4 +1,5 @@
 from collections import defaultdict
+from datetime import datetime, timezone
 
 from sqlalchemy import or_, select
 from sqlalchemy.exc import DBAPIError
@@ -11,6 +12,7 @@ from app.core.exceptions import (
 )
 from app.models.enums import EstadoComponente, EstadoEquipo, TipoMovimiento
 from app.models.inventory import (
+    AuditLog,
     Baja,
     Componente,
     Equipo,
@@ -19,13 +21,18 @@ from app.models.inventory import (
     UsuarioTecnico,
 )
 from app.schemas.tools import (
+    BorradorUSGOMResponse,
     ComponenteEquipoItem,
+    ConsultarComponenteResponse,
     ConsultarHistorialEquipoResponse,
     ConsultarStockResponse,
     EquipoDetalle,
+    LaboratorioItem,
     MovimientoEquipoItem,
     RegistrarBajaComponenteRequest,
     RegistrarBajaComponenteResponse,
+    RegistrarBajaRequest,
+    RegistrarBajaResponse,
     RegistrarMovimientoRequest,
     RegistrarMovimientoResponse,
     StockComponenteItem,
@@ -86,7 +93,16 @@ async def consultar_stock(
     )
 
     if tipo_pieza:
-        stmt = stmt.where(Componente.tipo.ilike(f"%{tipo_pieza.strip()}%"))
+        term = f"%{tipo_pieza.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Componente.tipo.ilike(term),
+                Componente.descripcion.ilike(term),
+                Componente.codigo_origen.ilike(term),
+                Componente.codigo_patrimonial.ilike(term),
+                Componente.numero_serie.ilike(term),
+            )
+        )
     if ubicacion:
         stmt = stmt.where(Laboratorio.nombre.ilike(f"%{ubicacion.strip()}%"))
     if estado is not None:
@@ -102,6 +118,7 @@ async def consultar_stock(
         items.append(
             StockComponenteItem(
                 id=comp.id,
+                codigo_origen=comp.codigo_origen,
                 tipo=comp.tipo,
                 descripcion=comp.descripcion,
                 estado=comp_estado,
@@ -138,7 +155,12 @@ async def consultar_historial_equipo(
     stmt_equipo = (
         select(Equipo, Laboratorio.nombre.label("laboratorio_nombre"))
         .join(Laboratorio, Equipo.laboratorio_id == Laboratorio.id)
-        .where(Equipo.codigo_patrimonial == codigo)
+        .where(
+            or_(
+                Equipo.codigo_patrimonial == codigo,
+                Equipo.nombre_identificador.ilike(codigo),
+            )
+        )
     )
     row = (await db.execute(stmt_equipo)).first()
     if row is None:
@@ -191,6 +213,140 @@ async def consultar_historial_equipo(
     )
 
 
+async def buscar_componente(
+    db: AsyncSession,
+    *,
+    codigo: str,
+) -> ConsultarComponenteResponse:
+    """Busca un componente por codigo_origen, codigo_patrimonial, numero_serie o ID numérico."""
+    term = codigo.strip()
+    filters = [
+        Componente.codigo_origen.ilike(term),
+        Componente.codigo_patrimonial == term,
+        Componente.numero_serie.ilike(term),
+    ]
+    if term.isdigit() and len(term) <= 9:
+        filters.append(Componente.id == int(term))
+
+    stmt = (
+        select(Componente, Laboratorio.nombre.label("laboratorio_nombre"))
+        .join(Laboratorio, Componente.laboratorio_actual_id == Laboratorio.id)
+        .where(or_(*filters))
+    )
+    row = (await db.execute(stmt)).first()
+    if row is None:
+        raise ResourceNotFoundError(
+            f"Componente con identificador '{term}' no encontrado.",
+            error_code="COMPONENTE_NOT_FOUND",
+        )
+
+    comp, lab_nombre = row
+
+    equipo_detalle: EquipoDetalle | None = None
+    if comp.equipo_id is not None:
+        eq_row = (
+            await db.execute(
+                select(Equipo, Laboratorio.nombre.label("laboratorio_nombre"))
+                .join(Laboratorio, Equipo.laboratorio_id == Laboratorio.id)
+                .where(Equipo.id == comp.equipo_id)
+            )
+        ).first()
+        if eq_row is not None:
+            eq, eq_lab = eq_row
+            equipo_detalle = EquipoDetalle(
+                id=eq.id,
+                codigo_patrimonial=eq.codigo_patrimonial,
+                nombre_identificador=eq.nombre_identificador,
+                tipo=eq.tipo,
+                estado=eq.estado,
+                laboratorio_id=eq.laboratorio_id,
+                laboratorio_nombre=eq_lab,
+                creado_en=eq.creado_en,
+            )
+
+    stmt_movs = (
+        select(MovimientoHistorial)
+        .where(MovimientoHistorial.componente_id == comp.id)
+        .order_by(
+            MovimientoHistorial.fecha_movimiento.desc(),
+            MovimientoHistorial.id.desc(),
+        )
+    )
+    movimientos = (await db.execute(stmt_movs)).scalars().all()
+
+    return ConsultarComponenteResponse(
+        componente=StockComponenteItem(
+            id=comp.id,
+            codigo_origen=comp.codigo_origen,
+            tipo=comp.tipo,
+            descripcion=comp.descripcion,
+            estado=comp.estado or EstadoComponente.EN_STOCK,
+            codigo_patrimonial=comp.codigo_patrimonial,
+            numero_serie=comp.numero_serie,
+            es_periferico=bool(comp.es_periferico),
+            laboratorio_id=comp.laboratorio_actual_id,
+            laboratorio_nombre=lab_nombre,
+            equipo_id=comp.equipo_id,
+        ),
+        equipo=equipo_detalle,
+        historial_movimientos=[
+            MovimientoEquipoItem.model_validate(m) for m in movimientos
+        ],
+    )
+
+
+async def listar_laboratorios(db: AsyncSession) -> list[LaboratorioItem]:
+    """Devuelve el catálogo de laboratorios y almacenes."""
+    stmt = select(Laboratorio).order_by(Laboratorio.id)
+    labs = (await db.execute(stmt)).scalars().all()
+    return [
+        LaboratorioItem(
+            id=lab.id,
+            nombre=lab.nombre,
+            es_almacen=bool(lab.es_almacen),
+        )
+        for lab in labs
+    ]
+
+
+async def listar_equipos(
+    db: AsyncSession,
+    *,
+    laboratorio_id: int | None = None,
+    limit: int = 12,
+) -> list[EquipoDetalle]:
+    """Devuelve los equipos registrados (opcionalmente filtrados por laboratorio)."""
+    stmt = (
+        select(Equipo, Laboratorio.nombre.label("laboratorio_nombre"))
+        .join(Laboratorio, Equipo.laboratorio_id == Laboratorio.id)
+        .where(Equipo.estado != EstadoEquipo.DADO_DE_BAJA)
+        .order_by(Equipo.nombre_identificador, Equipo.id)
+        .limit(max(1, min(limit, 50)))
+    )
+    if laboratorio_id is not None:
+        stmt = stmt.where(Equipo.laboratorio_id == laboratorio_id)
+
+    rows = (await db.execute(stmt)).all()
+    return [
+        EquipoDetalle(
+            id=eq.id,
+            codigo_patrimonial=eq.codigo_patrimonial,
+            nombre_identificador=eq.nombre_identificador,
+            tipo=eq.tipo,
+            estado=eq.estado,
+            laboratorio_id=eq.laboratorio_id,
+            laboratorio_nombre=lab_nombre,
+            creado_en=eq.creado_en,
+        )
+        for eq, lab_nombre in rows
+    ]
+
+
+def _format_asiento_id(movimiento_id: int, fecha: datetime | None = None) -> str:
+    year = fecha.year if fecha is not None else datetime.now(timezone.utc).year
+    return f"MOV-{year}-{movimiento_id:04d}"
+
+
 async def registrar_movimiento(
     db: AsyncSession,
     payload: RegistrarMovimientoRequest,
@@ -201,6 +357,22 @@ async def registrar_movimiento(
     ensure_agent_active()
     try:
         await _validar_tecnico_activo(db, payload.tecnico_id)
+
+        if payload.idempotency_key:
+            existing_audit = (
+                await db.execute(
+                    select(AuditLog).where(
+                        AuditLog.accion == "TRASLADO_COMPONENTE",
+                        AuditLog.datos_nuevos["idempotency_key"].astext
+                        == payload.idempotency_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_audit is not None:
+                raise ConcurrencyConflictError(
+                    "Esta confirmación de traslado ya fue procesada anteriormente.",
+                    error_code="DUPLICATE_CONFIRMATION",
+                )
 
         comp = (
             await db.execute(
@@ -235,12 +407,9 @@ async def registrar_movimiento(
                 error_code="LABORATORIO_NOT_FOUND",
             )
 
-        if (
-            payload.origen_id == payload.destino_id
-            and payload.equipo_destino_id == comp.equipo_id
-        ):
+        if payload.origen_id == payload.destino_id:
             raise BusinessRuleViolationError(
-                "El origen y el destino del movimiento son idénticos.",
+                "No se puede trasladar una pieza al mismo espacio de origen. Selecciona una ubicación destino diferente.",
                 error_code="MOVIMIENTO_REDUNDANTE",
             )
 
@@ -281,10 +450,10 @@ async def registrar_movimiento(
             equipo_origen_id, payload.equipo_destino_id
         )
 
-        if payload.equipo_destino_id is not None:
-            nuevo_estado = EstadoComponente.INSTALADO
-        elif estado_anterior == EstadoComponente.DEFECTUOSO:
+        if estado_anterior == EstadoComponente.DEFECTUOSO:
             nuevo_estado = EstadoComponente.DEFECTUOSO
+        elif payload.equipo_destino_id is not None or not bool(lab_destino.es_almacen):
+            nuevo_estado = EstadoComponente.INSTALADO
         else:
             nuevo_estado = EstadoComponente.EN_STOCK
 
@@ -305,6 +474,18 @@ async def registrar_movimiento(
         db.add(movimiento)
         await db.flush()
 
+        asiento_id = _format_asiento_id(movimiento.id, movimiento.fecha_movimiento)
+        datos_nuevos = {
+            "laboratorio_actual_id": comp.laboratorio_actual_id,
+            "equipo_id": comp.equipo_id,
+            "estado": nuevo_estado.value,
+            "movimiento_id": movimiento.id,
+            "asiento_id": asiento_id,
+            "tipo_movimiento": tipo_mov.value,
+        }
+        if payload.idempotency_key:
+            datos_nuevos["idempotency_key"] = payload.idempotency_key
+
         audit = await registrar_audit_log(
             db,
             origen=payload.origen_canal,
@@ -314,19 +495,14 @@ async def registrar_movimiento(
             usuario_id=payload.tecnico_id,
             actor_externo=payload.actor_externo,
             datos_anteriores=datos_anteriores,
-            datos_nuevos={
-                "laboratorio_actual_id": comp.laboratorio_actual_id,
-                "equipo_id": comp.equipo_id,
-                "estado": nuevo_estado.value,
-                "movimiento_id": movimiento.id,
-                "tipo_movimiento": tipo_mov.value,
-            },
+            datos_nuevos=datos_nuevos,
             ip_address=ip_address,
             motivo=payload.motivo,
         )
 
         return RegistrarMovimientoResponse(
             movimiento_id=movimiento.id,
+            asiento_id=asiento_id,
             componente_id=comp.id,
             tipo_movimiento=tipo_mov,
             estado_componente=nuevo_estado,
@@ -435,4 +611,253 @@ async def registrar_baja_componente(
         if _is_serialization_error(exc):
             raise ConcurrencyConflictError() from exc
         raise
+
+
+def _format_baja_asiento_id(baja_id: int, fecha: datetime | None = None) -> str:
+    year = fecha.year if fecha is not None else datetime.now(timezone.utc).year
+    return f"BAJA-TEC-{year}-{baja_id:04d}"
+
+
+async def registrar_baja_tecnica(
+    db: AsyncSession,
+    payload: RegistrarBajaRequest,
+    *,
+    ip_address: str | None = None,
+) -> RegistrarBajaResponse:
+    """Registra una baja técnica interna (DEFECTUOSO/INOPERATIVO) con evidencia, sin baja patrimonial SBN."""
+    ensure_agent_active()
+    try:
+        await _validar_tecnico_activo(db, payload.tecnico_id)
+
+        if payload.idempotency_key:
+            existing_audit = (
+                await db.execute(
+                    select(AuditLog).where(
+                        AuditLog.accion == "BAJA_TECNICA_INTERNA",
+                        AuditLog.datos_nuevos["idempotency_key"].astext
+                        == payload.idempotency_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_audit is not None:
+                raise ConcurrencyConflictError(
+                    "Esta confirmación de baja técnica ya fue procesada anteriormente.",
+                    error_code="DUPLICATE_CONFIRMATION",
+                )
+
+        if payload.componente_id is not None:
+            comp = (
+                await db.execute(
+                    select(Componente)
+                    .where(Componente.id == payload.componente_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if comp is None:
+                raise ResourceNotFoundError(
+                    f"Componente con ID {payload.componente_id} no encontrado.",
+                    error_code="COMPONENTE_NOT_FOUND",
+                )
+            if comp.estado in (EstadoComponente.DEFECTUOSO, EstadoComponente.DADO_DE_BAJA):
+                raise ConcurrencyConflictError(
+                    "El activo ya se encuentra marcado como defectuoso o dado de baja.",
+                    error_code="ACTIVO_YA_DEFECTUOSO_O_BAJA",
+                )
+
+            datos_anteriores = {
+                "tipo_objetivo": "componente",
+                "componente_id": comp.id,
+                "equipo_id": comp.equipo_id,
+                "laboratorio_actual_id": comp.laboratorio_actual_id,
+                "estado": comp.estado.value if comp.estado else None,
+            }
+            if comp.equipo_id is not None:
+                comp.equipo_id = None
+                comp.laboratorio_actual_id = 1  # Almacén
+            comp.estado = EstadoComponente.DEFECTUOSO
+
+            activo_codigo = (
+                comp.codigo_origen
+                or comp.codigo_patrimonial
+                or comp.numero_serie
+                or f"CMP-{comp.id}"
+            )
+            nuevo_estado = EstadoComponente.DEFECTUOSO.value
+            baja = Baja(
+                componente_id=comp.id,
+                equipo_id=None,
+                tecnico_id=payload.tecnico_id,
+                motivo_falla=payload.motivo_falla,
+            )
+            registro_ref_id = comp.id
+        else:
+            assert payload.equipo_id is not None
+            eq = (
+                await db.execute(
+                    select(Equipo)
+                    .where(Equipo.id == payload.equipo_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if eq is None:
+                raise ResourceNotFoundError(
+                    f"Equipo con ID {payload.equipo_id} no encontrado.",
+                    error_code="EQUIPO_NOT_FOUND",
+                )
+            if eq.estado in (EstadoEquipo.INOPERATIVO, EstadoEquipo.DADO_DE_BAJA):
+                raise ConcurrencyConflictError(
+                    "El activo ya se encuentra marcado como defectuoso o dado de baja.",
+                    error_code="ACTIVO_YA_DEFECTUOSO_O_BAJA",
+                )
+
+            datos_anteriores = {
+                "tipo_objetivo": "equipo",
+                "equipo_id": eq.id,
+                "laboratorio_id": eq.laboratorio_id,
+                "estado": eq.estado.value if eq.estado else None,
+            }
+            eq.estado = EstadoEquipo.INOPERATIVO
+
+            activo_codigo = eq.codigo_patrimonial or eq.nombre_identificador or f"EQ-{eq.id}"
+            nuevo_estado = EstadoEquipo.INOPERATIVO.value
+            baja = Baja(
+                componente_id=None,
+                equipo_id=eq.id,
+                tecnico_id=payload.tecnico_id,
+                motivo_falla=payload.motivo_falla,
+            )
+            registro_ref_id = eq.id
+
+        db.add(baja)
+        await db.flush()
+
+        fecha_baja = baja.fecha_baja or datetime.now(timezone.utc)
+        asiento_id = _format_baja_asiento_id(baja.id, fecha_baja)
+
+        datos_nuevos = {
+            "baja_id": baja.id,
+            "asiento_id": asiento_id,
+            "activo_codigo": activo_codigo,
+            "componente_id": baja.componente_id,
+            "equipo_id": baja.equipo_id,
+            "nuevo_estado": nuevo_estado,
+            "estado_patrimonial": "PENDIENTE_USGOM",
+            "evidencia_foto_ref": payload.evidencia_foto_ref,
+        }
+        if payload.idempotency_key:
+            datos_nuevos["idempotency_key"] = payload.idempotency_key
+
+        audit = await registrar_audit_log(
+            db,
+            origen=payload.origen_canal or "TELEGRAM_BOT",
+            accion="BAJA_TECNICA_INTERNA",
+            tabla_afectada="bajas",
+            registro_id=baja.id or registro_ref_id,
+            usuario_id=payload.tecnico_id,
+            actor_externo=payload.actor_externo,
+            datos_anteriores=datos_anteriores,
+            datos_nuevos=datos_nuevos,
+            ip_address=ip_address,
+            motivo=payload.motivo_falla,
+        )
+
+        return RegistrarBajaResponse(
+            baja_id=baja.id,
+            asiento_id=asiento_id,
+            activo_codigo=activo_codigo,
+            nuevo_estado=nuevo_estado,
+            fecha_baja=fecha_baja,
+            audit_log_id=audit.id,
+        )
+    except DBAPIError as exc:
+        if _is_serialization_error(exc):
+            raise ConcurrencyConflictError() from exc
+        raise
+
+
+async def generar_borrador_solicitud_usgom(
+    db: AsyncSession,
+    *,
+    baja_id: int,
+) -> BorradorUSGOMResponse:
+    """Genera el borrador formal de informe técnico preliminar para USGOM a partir de una baja registrada."""
+    baja = await db.get(Baja, baja_id)
+    if baja is None:
+        raise ResourceNotFoundError(
+            f"Registro de baja técnica con ID {baja_id} no encontrado.",
+            error_code="BAJA_NOT_FOUND",
+        )
+
+    tecnico = await db.get(UsuarioTecnico, baja.tecnico_id)
+    tecnico_nombre = (
+        f"{tecnico.nombres} {tecnico.apellidos}".strip()
+        if tecnico is not None
+        else f"Técnico ID {baja.tecnico_id}"
+    )
+
+    activo_codigo = "N/A"
+    activo_desc = "Activo de soporte"
+    ubicacion = "Soporte Técnico FISI–UNMSM"
+    estado_interno = "DEFECTUOSO"
+
+    if baja.componente_id is not None:
+        comp = await db.get(Componente, baja.componente_id)
+        if comp is not None:
+            activo_codigo = (
+                comp.codigo_origen
+                or comp.codigo_patrimonial
+                or comp.numero_serie
+                or f"CMP-{comp.id}"
+            )
+            activo_desc = f"{comp.tipo} — {comp.descripcion}"
+            lab = await db.get(Laboratorio, comp.laboratorio_actual_id)
+            if lab is not None:
+                ubicacion = lab.nombre
+            estado_interno = (comp.estado or EstadoComponente.DEFECTUOSO).value
+    elif baja.equipo_id is not None:
+        eq = await db.get(Equipo, baja.equipo_id)
+        if eq is not None:
+            activo_codigo = eq.codigo_patrimonial or eq.nombre_identificador or f"EQ-{eq.id}"
+            activo_desc = f"{eq.nombre_identificador} ({eq.tipo or 'Equipo'})"
+            lab = await db.get(Laboratorio, eq.laboratorio_id)
+            if lab is not None:
+                ubicacion = lab.nombre
+            estado_interno = (eq.estado or EstadoEquipo.INOPERATIVO).value
+
+    fecha_str = (
+        baja.fecha_baja.strftime("%Y-%m-%d %H:%M UTC")
+        if baja.fecha_baja is not None
+        else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    )
+    asiento_id = _format_baja_asiento_id(baja.id, baja.fecha_baja)
+    normativa = "Directiva N.° 0006-2021-EF/54.01 y modificatorias (RAEE / Baja Técnica)"
+
+    borrador = (
+        "📄 BORRADOR DE INFORME TÉCNICO PRELIMINAR — USGOM / CONTROL PATRIMONIAL\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• N.° Asiento Interno : {asiento_id}\n"
+        f"• Fecha de Evaluación : {fecha_str}\n"
+        f"• Unidad Orgánica     : Soporte Técnico — FISI UNMSM\n"
+        f"• Técnico Evaluador   : {tecnico_nombre}\n"
+        f"• Activo Evaluado     : {activo_desc}\n"
+        f"• Código / Ref. SBN   : {activo_codigo}\n"
+        f"• Ubicación Actual    : {ubicacion}\n"
+        f"• Estado Interno BD   : {estado_interno}\n\n"
+        f"📋 Diagnóstico y Sustento Técnico (Causal de Falla / RAEE):\n"
+        f"{baja.motivo_falla}\n\n"
+        f"⚖️ Marco Normativo:\n"
+        f"Emitido como sustento técnico preliminar conforme a la {normativa}.\n\n"
+        "⚠️ NOTA IMPORTANTE:\n"
+        "Este documento es un borrador técnico interno y NO constituye una baja "
+        "patrimonial definitiva en SIGA/SBN. Requiere evaluación y aprobación formal "
+        "de USGOM / Control Patrimonial."
+    )
+
+    return BorradorUSGOMResponse(
+        baja_id=baja.id,
+        asiento_id=asiento_id,
+        activo_codigo=activo_codigo,
+        normativa=normativa,
+        borrador_texto=borrador,
+    )
 

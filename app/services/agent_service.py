@@ -18,7 +18,13 @@ from app.schemas.tools import (
 )
 from app.services import tools_service
 from app.services.killswitch_service import ensure_agent_active
-from app.services.llm_client import HttpxLLMClient, LLMClient, SYSTEM_PROMPT
+from app.services.llm_client import (
+    GoogleGenAILLMClient,
+    LLMClient,
+    LLMToolCall,
+    NATIVE_TOOLS,
+    SYSTEM_PROMPT,
+)
 from app.services.privacy_service import mask_pii
 
 ToolName = Literal[
@@ -26,6 +32,7 @@ ToolName = Literal[
     "consultar_historial_equipo",
     "registrar_movimiento",
     "registrar_baja_componente",
+    "generar_borrador_solicitud_usgom",
 ]
 
 _MUTATION_TOOLS = {"registrar_movimiento", "registrar_baja_componente"}
@@ -41,10 +48,11 @@ class _ConsultarHistorialArgs(BaseModel):
     codigo_patrimonial: str = Field(..., min_length=1)
 
 
-class _LLMToolEnvelope(BaseModel):
-    tool_name: ToolName | None = None
-    arguments: dict[str, Any] = Field(default_factory=dict)
-    reply: str | None = None
+class _GenerarBorradorUSGOMArgs(BaseModel):
+    id_pieza: int | None = Field(default=None, gt=0)
+    codigo_patrimonial: str | None = None
+    motivo_falla: str = Field(..., min_length=3, max_length=1000)
+    diagnostico_tecnico: str | None = None
 
 
 def _strip_markdown_fences(raw: str) -> str:
@@ -59,33 +67,30 @@ def _strip_markdown_fences(raw: str) -> str:
     return text
 
 
-def _validate_tool_call(
-    raw_content: str,
+def _validate_native_tool_call(
+    tool_call: LLMToolCall,
     request: AgentQueryRequest,
-) -> tuple[_LLMToolEnvelope, BaseModel | None]:
-    cleaned = _strip_markdown_fences(raw_content)
-    parsed = json.loads(cleaned)
-    envelope = _LLMToolEnvelope.model_validate(parsed)
-
-    if envelope.tool_name is None:
-        return envelope, None
-
-    args = dict(envelope.arguments)
-    if envelope.tool_name in _MUTATION_TOOLS:
-        if "tecnico_id" not in args and request.tecnico_id is not None:
-            args["tecnico_id"] = request.tecnico_id
-        args.setdefault("origen_canal", request.origen_canal)
-        if request.actor_externo and "actor_externo" not in args:
-            args["actor_externo"] = request.actor_externo
-
+) -> tuple[ToolName, BaseModel]:
     validator_map: dict[str, type[BaseModel]] = {
         "consultar_stock": _ConsultarStockArgs,
         "consultar_historial_equipo": _ConsultarHistorialArgs,
         "registrar_movimiento": RegistrarMovimientoRequest,
         "registrar_baja_componente": RegistrarBajaComponenteRequest,
+        "generar_borrador_solicitud_usgom": _GenerarBorradorUSGOMArgs,
     }
-    validated_args = validator_map[envelope.tool_name].model_validate(args)
-    return envelope, validated_args
+    if tool_call.name not in validator_map:
+        raise ValueError(f"Herramienta no autorizada: {tool_call.name}")
+
+    args = dict(tool_call.arguments)
+    if tool_call.name in _MUTATION_TOOLS:
+        if ("tecnico_id" not in args or args.get("tecnico_id") is None) and request.tecnico_id is not None:
+            args["tecnico_id"] = request.tecnico_id
+        args.setdefault("origen_canal", request.origen_canal)
+        if request.actor_externo and "actor_externo" not in args:
+            args["actor_externo"] = request.actor_externo
+
+    validated_args = validator_map[tool_call.name].model_validate(args)
+    return tool_call.name, validated_args  # type: ignore[return-value]
 
 
 async def _execute_tool(
@@ -120,28 +125,47 @@ async def _execute_tool(
             ubicacion=validated_args.ubicacion,
             estado=validated_args.estado,
         )
+        result_payload = res.model_dump(mode="json")
     elif tool_name == "consultar_historial_equipo":
         assert isinstance(validated_args, _ConsultarHistorialArgs)
         res = await tools_service.consultar_historial_equipo(
             db, codigo_patrimonial=validated_args.codigo_patrimonial
         )
+        result_payload = res.model_dump(mode="json")
     elif tool_name == "registrar_movimiento":
         assert isinstance(validated_args, RegistrarMovimientoRequest)
         res = await tools_service.registrar_movimiento(
             db, validated_args, ip_address=ip_address
         )
-    else:
+        result_payload = res.model_dump(mode="json")
+    elif tool_name == "registrar_baja_componente":
         assert isinstance(validated_args, RegistrarBajaComponenteRequest)
         res = await tools_service.registrar_baja_componente(
             db, validated_args, ip_address=ip_address
         )
+        result_payload = res.model_dump(mode="json")
+    else:
+        assert isinstance(validated_args, _GenerarBorradorUSGOMArgs)
+        result_payload = {
+            "estado_patrimonial": "BORRADOR_PRELIMINAR_USGOM",
+            "normativa": "Directiva N.° 0006-2021-EF/54.01",
+            "id_pieza": validated_args.id_pieza,
+            "codigo_patrimonial": validated_args.codigo_patrimonial,
+            "motivo_falla": validated_args.motivo_falla,
+            "diagnostico_tecnico": validated_args.diagnostico_tecnico
+            or validated_args.motivo_falla,
+            "nota": (
+                "Borrador informativo generado sin modificar la base de datos ni "
+                "ejecutar baja patrimonial definitiva."
+            ),
+        }
 
     return ToolCallExecution(
         tool_name=tool_name,
         arguments=args_dict,
         executed=True,
         requiere_confirmacion=False,
-        result=res.model_dump(mode="json"),
+        result=result_payload,
     )
 
 
@@ -152,10 +176,10 @@ async def procesar_consulta_agente(
     llm_client: LLMClient | None = None,
     ip_address: str | None = None,
 ) -> AgentQueryResponse:
-    """Orquesta una consulta en lenguaje natural con Data Masking, Function Calling y reintento JSON."""
+    """Orquesta consultas en lenguaje natural con Data Masking y Function Calling nativo (google-genai)."""
     ensure_agent_active()
     settings = get_settings()
-    client = llm_client or HttpxLLMClient(settings)
+    client = llm_client or GoogleGenAILLMClient(settings)
 
     mask_result = mask_pii(payload.mensaje)
     messages: list[dict[str, str]] = [
@@ -163,42 +187,59 @@ async def procesar_consulta_agente(
     ]
 
     max_retries = max(0, settings.LLM_MAX_RETRIES)
-    envelope: _LLMToolEnvelope | None = None
+    selected_tool: ToolName | None = None
     validated_args: BaseModel | None = None
+    direct_reply: str | None = None
     reintentos_json = 0
 
     for attempt in range(max_retries + 1):
-        llm_res = await client.complete(
+        llm_res = await client.complete_with_tools(
             system_prompt=SYSTEM_PROMPT,
             messages=messages,
-            json_mode=True,
+            tools=NATIVE_TOOLS,
         )
-        try:
-            envelope, validated_args = _validate_tool_call(llm_res.content, payload)
+        if not llm_res.tool_calls:
+            direct_reply = llm_res.content
             break
-        except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+
+        try:
+            selected_tool, validated_args = _validate_native_tool_call(
+                llm_res.tool_calls[0], payload
+            )
+            break
+        except (ValidationError, ValueError) as exc:
             if attempt >= max_retries:
                 raise UtilSAGError(
-                    f"El modelo no produjo un JSON de herramienta válido tras {max_retries + 1} intentos.",
+                    f"El modelo no produjo parámetros válidos de herramienta tras {max_retries + 1} intentos.",
                     status_code=502,
-                    error_code="LLM_INVALID_JSON",
+                    error_code="LLM_INVALID_TOOL_ARGS",
                 ) from exc
             reintentos_json += 1
-            messages.append({"role": "assistant", "content": llm_res.content})
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "tool_name": llm_res.tool_calls[0].name,
+                            "arguments": llm_res.tool_calls[0].arguments,
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            )
             messages.append(
                 {
                     "role": "user",
                     "content": (
-                        f"El JSON anterior es inválido ({exc}). "
-                        "Corrige el formato y devuelve únicamente un JSON válido según el esquema."
+                        f"Los parámetros de la herramienta son inválidos ({exc}). "
+                        "Corrige los argumentos y vuelve a invocar la herramienta autorizada."
                     ),
                 }
             )
 
-    assert envelope is not None
-    if envelope.tool_name is None or validated_args is None:
+    if selected_tool is None or validated_args is None:
         return AgentQueryResponse(
-            respuesta=envelope.reply
+            respuesta=direct_reply
             or "No se identificó una operación de inventario aplicable.",
             mensaje_sanitizado=mask_result.masked_text,
             redacciones_aplicadas=mask_result.redactions,
@@ -209,7 +250,7 @@ async def procesar_consulta_agente(
 
     execution = await _execute_tool(
         db,
-        tool_name=envelope.tool_name,
+        tool_name=selected_tool,
         validated_args=validated_args,
         ejecutar_mutaciones=payload.ejecutar_mutaciones,
         ip_address=ip_address,
@@ -232,10 +273,10 @@ async def procesar_consulta_agente(
                 ),
             }
         ]
-        final_llm = await client.complete(
+        final_llm = await client.complete_with_tools(
             system_prompt=SYSTEM_PROMPT,
             messages=synthesis_messages,
-            json_mode=False,
+            tools=None,
         )
         respuesta = final_llm.content.strip()
 
@@ -247,4 +288,3 @@ async def procesar_consulta_agente(
         reintentos_json=reintentos_json,
         modelo=client.model_name,
     )
-

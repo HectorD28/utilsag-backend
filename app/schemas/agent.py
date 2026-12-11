@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class AgentQueryRequest(BaseModel):
@@ -10,6 +10,13 @@ class AgentQueryRequest(BaseModel):
         max_length=2000,
         description="Consulta o instrucción en lenguaje natural del técnico",
     )
+
+    @field_validator("mensaje", mode="before")
+    @classmethod
+    def _strip_mensaje(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
     tecnico_id: int | None = Field(
         default=None,
         gt=0,

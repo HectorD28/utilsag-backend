@@ -1,7 +1,9 @@
 from collections.abc import AsyncGenerator
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from google.genai import errors as genai_errors
 from httpx import ASGITransport, AsyncClient
 
 from app.core.config import Settings
@@ -12,12 +14,17 @@ from app.models.enums import EstadoComponente, TipoMovimiento
 from app.schemas.agent import AgentQueryRequest, AgentQueryResponse
 from app.schemas.tools import ConsultarStockResponse, RegistrarMovimientoResponse
 from app.services import agent_service, tools_service
-from app.services.llm_client import HttpxLLMClient, LLMCallResult
+from app.services.llm_client import (
+    GoogleGenAILLMClient,
+    LLMCallResult,
+    LLMToolCall,
+    RATE_LIMIT_USER_MESSAGE,
+)
 from app.services.privacy_service import mask_pii
 
 
 class _FakeLLMClient:
-    def __init__(self, responses: list[str], model: str = "fake:test-model"):
+    def __init__(self, responses: list[LLMCallResult], model: str = "gemini:gemini-2.5-flash"):
         self._responses = list(responses)
         self._model = model
         self.calls: list[dict] = []
@@ -26,15 +33,20 @@ class _FakeLLMClient:
     def model_name(self) -> str:
         return self._model
 
-    async def complete(self, *, system_prompt, messages, json_mode=False):
+    async def complete_with_tools(self, *, system_prompt, messages, tools=None):
         self.calls.append(
             {
                 "system_prompt": system_prompt,
                 "messages": list(messages),
-                "json_mode": json_mode,
+                "has_tools": bool(tools),
             }
         )
-        return LLMCallResult(content=self._responses.pop(0), model=self._model)
+        return self._responses.pop(0)
+
+    async def complete_vision_structured(
+        self, *, system_prompt, prompt, image_bytes, mime_type="image/jpeg", response_schema
+    ):
+        return LLMCallResult(content="{}", model=self._model)
 
 
 async def _override_get_db() -> AsyncGenerator[None, None]:
@@ -65,7 +77,7 @@ def test_mask_pii_oculta_datos_personales_y_preserva_sbn():
     assert res.redactions == ["EMAIL:1", "PHONE:1", "DNI:1"]
 
 
-async def test_agent_consultar_stock_con_reintento_json(monkeypatch):
+async def test_agent_consultar_stock_con_reintento_parametros(monkeypatch):
     mock_stock = ConsultarStockResponse(total=2, resumen=[], items=[])
     monkeypatch.setattr(
         tools_service, "consultar_stock", AsyncMock(return_value=mock_stock)
@@ -73,9 +85,20 @@ async def test_agent_consultar_stock_con_reintento_json(monkeypatch):
 
     llm = _FakeLLMClient(
         [
-            "{json_malformado",
-            '{"tool_name": "consultar_stock", "arguments": {"tipo_pieza": "RAM"}}',
-            "Hay 2 memorias RAM disponibles según el inventario.",
+            LLMCallResult(
+                content="",
+                model="gemini:gemini-2.5-flash",
+                tool_calls=[LLMToolCall(name="consultar_stock", arguments={"estado": "INVALIDO"})],
+            ),
+            LLMCallResult(
+                content="",
+                model="gemini:gemini-2.5-flash",
+                tool_calls=[LLMToolCall(name="consultar_stock", arguments={"tipo_pieza": "RAM"})],
+            ),
+            LLMCallResult(
+                content="Hay 2 memorias RAM disponibles según el inventario.",
+                model="gemini:gemini-2.5-flash",
+            ),
         ]
     )
 
@@ -93,8 +116,13 @@ async def test_agent_consultar_stock_con_reintento_json(monkeypatch):
     assert "2 memorias RAM" in resp.respuesta
 
 
-async def test_agent_falla_tras_agotar_reintentos_json():
-    llm = _FakeLLMClient(["no-json-1", "no-json-2", "no-json-3"])
+async def test_agent_falla_tras_agotar_reintentos_tool_args():
+    bad = LLMCallResult(
+        content="",
+        model="gemini:gemini-2.5-flash",
+        tool_calls=[LLMToolCall(name="herramienta_desconocida", arguments={})],
+    )
+    llm = _FakeLLMClient([bad, bad, bad])
     req = AgentQueryRequest(mensaje="Consulta cualquiera")
 
     with pytest.raises(UtilSAGError) as exc_info:
@@ -103,7 +131,7 @@ async def test_agent_falla_tras_agotar_reintentos_json():
         )
 
     assert exc_info.value.status_code == 502
-    assert exc_info.value.error_code == "LLM_INVALID_JSON"
+    assert exc_info.value.error_code == "LLM_INVALID_TOOL_ARGS"
 
 
 async def test_agent_guardrail_hitl_no_ejecuta_mutacion_sin_confirmacion(monkeypatch):
@@ -112,8 +140,21 @@ async def test_agent_guardrail_hitl_no_ejecuta_mutacion_sin_confirmacion(monkeyp
 
     llm = _FakeLLMClient(
         [
-            '{"tool_name": "registrar_movimiento", "arguments": '
-            '{"id_pieza": 699, "origen_id": 2, "destino_id": 1, "motivo": "Mantenimiento"}}'
+            LLMCallResult(
+                content="",
+                model="gemini:gemini-2.5-flash",
+                tool_calls=[
+                    LLMToolCall(
+                        name="registrar_movimiento",
+                        arguments={
+                            "id_pieza": 699,
+                            "origen_id": 2,
+                            "destino_id": 1,
+                            "motivo": "Mantenimiento",
+                        },
+                    )
+                ],
+            )
         ]
     )
     req = AgentQueryRequest(
@@ -133,6 +174,7 @@ async def test_agent_guardrail_hitl_no_ejecuta_mutacion_sin_confirmacion(monkeyp
 async def test_agent_ejecuta_mutacion_cuando_confirmada(monkeypatch):
     mock_mov = RegistrarMovimientoResponse(
         movimiento_id=15,
+        asiento_id="MOV-2026-0015",
         componente_id=699,
         tipo_movimiento=TipoMovimiento.TRASLADO,
         estado_componente=EstadoComponente.EN_STOCK,
@@ -146,9 +188,25 @@ async def test_agent_ejecuta_mutacion_cuando_confirmada(monkeypatch):
 
     llm = _FakeLLMClient(
         [
-            '{"tool_name": "registrar_movimiento", "arguments": '
-            '{"id_pieza": 699, "origen_id": 2, "destino_id": 1, "motivo": "Mantenimiento"}}',
-            "Traslado #15 registrado correctamente.",
+            LLMCallResult(
+                content="",
+                model="gemini:gemini-2.5-flash",
+                tool_calls=[
+                    LLMToolCall(
+                        name="registrar_movimiento",
+                        arguments={
+                            "id_pieza": 699,
+                            "origen_id": 2,
+                            "destino_id": 1,
+                            "motivo": "Mantenimiento",
+                        },
+                    )
+                ],
+            ),
+            LLMCallResult(
+                content="Traslado #15 registrado correctamente.",
+                model="gemini:gemini-2.5-flash",
+            ),
         ]
     )
     req = AgentQueryRequest(
@@ -164,14 +222,80 @@ async def test_agent_ejecuta_mutacion_cuando_confirmada(monkeypatch):
     assert resp.tool_calls[0].result["movimiento_id"] == 15
 
 
+async def test_agent_borrador_usgom_solo_lectura():
+    llm = _FakeLLMClient(
+        [
+            LLMCallResult(
+                content="",
+                model="gemini:gemini-2.5-flash",
+                tool_calls=[
+                    LLMToolCall(
+                        name="generar_borrador_solicitud_usgom",
+                        arguments={
+                            "id_pieza": 12,
+                            "codigo_patrimonial": "740868655163",
+                            "motivo_falla": "Cortocircuito en fuente de poder",
+                        },
+                    )
+                ],
+            ),
+            LLMCallResult(
+                content="Borrador preliminar USGOM preparado sin modificar la BD.",
+                model="gemini:gemini-2.5-flash",
+            ),
+        ]
+    )
+    req = AgentQueryRequest(mensaje="Genera borrador USGOM para pieza 12")
+    resp = await agent_service.procesar_consulta_agente(
+        None, req, llm_client=llm  # type: ignore[arg-type]
+    )
+
+    assert resp.tool_calls[0].tool_name == "generar_borrador_solicitud_usgom"
+    assert resp.tool_calls[0].executed is True
+    assert resp.tool_calls[0].result["estado_patrimonial"] == "BORRADOR_PRELIMINAR_USGOM"
+
+
 async def test_llm_client_not_configured_503():
-    client = HttpxLLMClient(Settings(LLM_PROVIDER="gemini", LLM_API_KEY=""))
+    client = GoogleGenAILLMClient(Settings(GEMINI_API_KEY="", LLM_API_KEY=""))
     with pytest.raises(UtilSAGError) as exc_info:
-        await client.complete(
+        await client.complete_with_tools(
             system_prompt="sys", messages=[{"role": "user", "content": "hola"}]
         )
     assert exc_info.value.status_code == 503
     assert exc_info.value.error_code == "LLM_NOT_CONFIGURED"
+
+
+async def test_llm_client_maneja_api_error_429_resource_exhausted():
+    fake_sdk = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=AsyncMock(
+                    side_effect=genai_errors.APIError(
+                        429,
+                        {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+                    )
+                )
+            )
+        )
+    )
+    client = GoogleGenAILLMClient(
+        Settings(GEMINI_API_KEY="test-key", GEMINI_MODEL_NAME="gemini-2.5-flash"),
+        client=fake_sdk,  # type: ignore[arg-type]
+    )
+    with pytest.raises(UtilSAGError) as exc_info:
+        await client.complete_with_tools(
+            system_prompt="sys", messages=[{"role": "user", "content": "Stock RAM"}]
+        )
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.error_code == "LLM_RATE_LIMIT"
+    assert exc_info.value.message == RATE_LIMIT_USER_MESSAGE
+
+
+def test_agent_query_request_strips_whitespace():
+    req = AgentQueryRequest(mensaje="   Stock de RAM   ")
+    assert req.mensaje == "Stock de RAM"
+    with pytest.raises(Exception):
+        AgentQueryRequest(mensaje="   a   ")
 
 
 async def test_api_agent_query_endpoint(monkeypatch):
@@ -181,7 +305,7 @@ async def test_api_agent_query_endpoint(monkeypatch):
         redacciones_aplicadas=[],
         tool_calls=[],
         reintentos_json=0,
-        modelo="fake:test",
+        modelo="gemini:gemini-2.5-flash",
     )
     monkeypatch.setattr(
         agent_service,
@@ -199,4 +323,3 @@ async def test_api_agent_query_endpoint(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["respuesta"] == "Stock verificado."
-

@@ -200,6 +200,8 @@ async def test_registrar_movimiento_asignacion_y_audit_log():
 
     assert resp.tipo_movimiento == TipoMovimiento.ASIGNACION
     assert resp.estado_componente == EstadoComponente.INSTALADO
+    assert resp.asiento_id is not None
+    assert resp.asiento_id.startswith("MOV-")
     assert comp.laboratorio_actual_id == 2
     assert comp.equipo_id == 20
     assert any(isinstance(o, MovimientoHistorial) for o in db._added)
@@ -334,3 +336,128 @@ async def test_registrar_baja_componente_propuesta_ok():
     assert len(audits) == 1
     assert audits[0].accion == "PROPUESTA_BAJA_COMPONENTE"
 
+
+
+async def test_registrar_baja_tecnica_componente_defectuoso_nunca_dado_de_baja():
+    from app.schemas.tools import RegistrarBajaRequest
+
+    tecnico = UsuarioTecnico(id=4, nombres="Técnico", apellidos="Demo", activo=True)
+    comp = Componente(
+        id=15,
+        codigo_origen="CMP-00015",
+        equipo_id=7,
+        laboratorio_actual_id=2,
+        tipo="Fuente de Poder",
+        descripcion="PSU 500W",
+        estado=EstadoComponente.INSTALADO,
+    )
+    db = _make_db_session(
+        get_map={(UsuarioTecnico, 4): tecnico},
+        execute_results=[
+            _FakeResult(scalar=None),  # idempotency check -> no existe
+            _FakeResult(scalar=comp),  # SELECT FOR UPDATE componente
+        ],
+    )
+
+    payload = RegistrarBajaRequest(
+        componente_id=15,
+        tecnico_id=4,
+        motivo_falla="Cortocircuito en etapa primaria de fuente",
+        evidencia_foto_ref="uploads/bajas/baja_demo_abc123.jpg",
+        idempotency_key="tok-baja-001",
+    )
+    resp = await tools_service.registrar_baja_tecnica(db, payload, ip_address="127.0.0.1")
+
+    assert resp.nuevo_estado == "DEFECTUOSO"
+    assert comp.estado == EstadoComponente.DEFECTUOSO
+    assert comp.estado != EstadoComponente.DADO_DE_BAJA
+    assert comp.equipo_id is None
+    assert comp.laboratorio_actual_id == 1
+    assert resp.asiento_id.startswith("BAJA-TEC-")
+    assert any(isinstance(o, Baja) for o in db._added)
+    audits = [o for o in db._added if isinstance(o, AuditLog)]
+    assert len(audits) == 1
+    assert audits[0].accion == "BAJA_TECNICA_INTERNA"
+    assert audits[0].datos_nuevos["idempotency_key"] == "tok-baja-001"
+    assert audits[0].datos_nuevos["evidencia_foto_ref"] == "uploads/bajas/baja_demo_abc123.jpg"
+
+
+async def test_registrar_baja_tecnica_rechaza_doble_clic_y_ya_defectuoso():
+    from app.schemas.tools import RegistrarBajaRequest
+
+    tecnico = UsuarioTecnico(id=4, nombres="Técnico", apellidos="Demo", activo=True)
+    db_dup = _make_db_session(
+        get_map={(UsuarioTecnico, 4): tecnico},
+        execute_results=[_FakeResult(scalar=AuditLog(id=99))],
+    )
+    payload = RegistrarBajaRequest(
+        componente_id=15,
+        tecnico_id=4,
+        motivo_falla="Cortocircuito confirmado",
+        evidencia_foto_ref="uploads/bajas/foto.jpg",
+        idempotency_key="tok-dup",
+    )
+    with pytest.raises(ConcurrencyConflictError) as exc_dup:
+        await tools_service.registrar_baja_tecnica(db_dup, payload)
+    assert exc_dup.value.error_code == "DUPLICATE_CONFIRMATION"
+    assert len(db_dup._added) == 0
+
+    comp_def = Componente(
+        id=16,
+        codigo_origen="CMP-00016",
+        laboratorio_actual_id=1,
+        tipo="RAM",
+        descripcion="8GB DDR4",
+        estado=EstadoComponente.DEFECTUOSO,
+    )
+    db_def = _make_db_session(
+        get_map={(UsuarioTecnico, 4): tecnico},
+        execute_results=[_FakeResult(scalar=comp_def)],
+    )
+    payload_no_key = RegistrarBajaRequest(
+        componente_id=16,
+        tecnico_id=4,
+        motivo_falla="Módulo dañado",
+        evidencia_foto_ref="uploads/bajas/foto2.jpg",
+    )
+    with pytest.raises(ConcurrencyConflictError) as exc_def:
+        await tools_service.registrar_baja_tecnica(db_def, payload_no_key)
+    assert exc_def.value.error_code == "ACTIVO_YA_DEFECTUOSO_O_BAJA"
+    assert len(db_def._added) == 0
+
+
+async def test_generar_borrador_solicitud_usgom_ok():
+    tecnico = UsuarioTecnico(id=4, nombres="Juan", apellidos="Pérez", activo=True)
+    lab = Laboratorio(id=1, nombre="Almacén", es_almacen=True)
+    comp = Componente(
+        id=15,
+        codigo_origen="CMP-00015",
+        laboratorio_actual_id=1,
+        tipo="Fuente de Poder",
+        descripcion="PSU 500W",
+        estado=EstadoComponente.DEFECTUOSO,
+    )
+    baja = Baja(
+        id=426,
+        componente_id=15,
+        equipo_id=None,
+        tecnico_id=4,
+        motivo_falla="Cortocircuito en etapa primaria",
+        fecha_baja=datetime(2026, 12, 9, 17, 0, tzinfo=timezone.utc),
+    )
+    db = _make_db_session(
+        get_map={
+            (Baja, 426): baja,
+            (UsuarioTecnico, 4): tecnico,
+            (Componente, 15): comp,
+            (Laboratorio, 1): lab,
+        }
+    )
+
+    resp = await tools_service.generar_borrador_solicitud_usgom(db, baja_id=426)
+
+    assert resp.baja_id == 426
+    assert resp.asiento_id == "BAJA-TEC-2026-0426"
+    assert resp.activo_codigo == "CMP-00015"
+    assert "0006-2021-EF/54.01" in resp.borrador_texto
+    assert "NO constituye una baja patrimonial definitiva" in resp.borrador_texto

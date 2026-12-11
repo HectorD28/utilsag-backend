@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>UtilSAG-AI | Escáner QR / SBN</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 18px 16px 28px;
+      background: var(--tg-theme-bg-color, #0f172a);
+      color: var(--tg-theme-text-color, #f8fafc);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      min-height: 100vh;
+    }
+    .header {
+      width: 100%;
+      max-width: 440px;
+      text-align: center;
+    }
+    .header h1 {
+      margin: 0 0 4px;
+      font-size: 1.25rem;
+      font-weight: 700;
+    }
+    .header p {
+      margin: 0;
+      font-size: 0.88rem;
+      opacity: 0.8;
+    }
+    .actions {
+      width: 100%;
+      max-width: 440px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .big-btn {
+      width: 100%;
+      padding: 16px 18px;
+      border: none;
+      border-radius: 14px;
+      font-size: 1.02rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      transition: transform 0.1s ease, opacity 0.15s ease;
+    }
+    .big-btn:active { transform: scale(0.98); }
+    .big-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--tg-theme-button-color, #2563eb);
+      color: var(--tg-theme-button-text-color, #ffffff);
+    }
+    .btn-secondary {
+      background: #10b981;
+      color: #052e16;
+    }
+    .btn-capture {
+      background: #f59e0b;
+      color: #1c1917;
+    }
+    .camera-box {
+      width: 100%;
+      max-width: 440px;
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .camera-box.active { display: flex; }
+    video {
+      width: 100%;
+      min-height: 260px;
+      border-radius: 14px;
+      border: 2px solid #2563eb;
+      background: #000;
+      max-height: 55vh;
+      object-fit: cover;
+      display: block;
+    }
+    .status-card {
+      width: 100%;
+      max-width: 440px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: rgba(148, 163, 184, 0.14);
+      font-size: 0.92rem;
+      text-align: center;
+      line-height: 1.4;
+    }
+    .status-card.ok {
+      background: rgba(16, 185, 129, 0.2);
+      border: 1px solid #10b981;
+    }
+    .status-card.err {
+      background: rgba(239, 68, 68, 0.2);
+      border: 1px solid #ef4444;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>📷 Escáner UtilSAG-AI</h1>
+    <p>Lee códigos QR y placas patrimoniales SBN</p>
+  </div>
+
+  <div class="actions">
+    <button id="liveBtn" class="big-btn btn-primary" type="button">
+      📸 Activar cámara
+    </button>
+    <button id="uploadBtn" class="big-btn btn-secondary" type="button">
+      📁 Subir / Tomar foto
+    </button>
+    <input id="fileInput" class="hidden" type="file" accept="image/*" capture="environment" />
+  </div>
+
+  <div id="cameraBox" class="camera-box">
+    <video id="video" playsinline autoplay muted></video>
+    <button id="captureBtn" class="big-btn btn-capture" type="button">
+      🎯 Capturar y analizar
+    </button>
+  </div>
+
+  <div id="status" class="status-card">
+    Elige una opción superior para escanear el activo.
+  </div>
+
+  <canvas id="canvas" class="hidden"></canvas>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const liveBtn = document.getElementById("liveBtn");
+    const uploadBtn = document.getElementById("uploadBtn");
+    const fileInput = document.getElementById("fileInput");
+    const cameraBox = document.getElementById("cameraBox");
+    const video = document.getElementById("video");
+    const captureBtn = document.getElementById("captureBtn");
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("canvas");
+
+    let activeStream = null;
+
+    function setStatus(msg, kind) {
+      statusEl.textContent = msg;
+      statusEl.className = "status-card" + (kind ? " " + kind : "");
+    }
+
+    function stopCamera() {
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+        activeStream = null;
+      }
+      cameraBox.classList.remove("active");
+    }
+
+    function sendToTelegram(payload) {
+      if (tg) {
+        tg.sendData(JSON.stringify(payload));
+        setTimeout(() => tg.close(), 350);
+      }
+    }
+
+    async function analyzeImageBase64(base64Data, mimeType) {
+      liveBtn.disabled = true;
+      uploadBtn.disabled = true;
+      captureBtn.disabled = true;
+      setStatus("⏳ Analizando código QR / barras / placa SBN...", "");
+
+      try {
+        const resp = await fetch("/api/v1/agent/vision-ocr", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            imagen_base64: base64Data,
+            mime_type: mimeType || "image/jpeg",
+          }),
+        });
+
+        const data = await resp.json();
+        if (!resp.ok) {
+          const msg = data && data.detail ? data.detail : "Error al analizar la imagen.";
+          setStatus("⚠️ " + msg, "err");
+          return;
+        }
+
+        if (data.requiere_reintento || !data.codigo_sbn || (data.confianza || 0) < 0.90) {
+          const pct = Math.round((data.confianza || 0) * 100);
+          setStatus(
+            `⚠️ Lectura con baja confianza (${pct}%, mínimo 90%). Acerca un poco más la cámara e intenta nuevamente.`,
+            "err"
+          );
+          return;
+        }
+
+        stopCamera();
+        const pct = Math.round((data.confianza || 1) * 100);
+        setStatus(
+          `✅ Código detectado: ${data.codigo_sbn} (confianza ${pct}%). Enviando ficha a Telegram...`,
+          "ok"
+        );
+        sendToTelegram({
+          codigo: data.codigo_sbn,
+          numero_serie: data.numero_serie || null,
+          confianza: data.confianza,
+          metodo: data.modelo || "WEBAPP_VISION",
+        });
+      } catch (err) {
+        setStatus("⚠️ No se pudo conectar con el servidor de visión. Intenta nuevamente.", "err");
+      } finally {
+        liveBtn.disabled = false;
+        uploadBtn.disabled = false;
+        captureBtn.disabled = false;
+      }
+    }
+
+    liveBtn.addEventListener("click", async () => {
+      try {
+        stopCamera();
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          setStatus(
+            "⚠️ Este WebView de Telegram no permite cámara en vivo. Usa '📁 Subir / Tomar Foto Directa'.",
+            "err"
+          );
+          return;
+        }
+
+        setStatus("📷 Solicitando permiso de cámara trasera...", "");
+        cameraBox.classList.add("active");
+
+        try {
+          activeStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "environment" },
+            audio: false,
+          });
+        } catch (_) {
+          activeStream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
+
+        video.muted = true;
+        video.setAttribute("muted", "");
+        video.setAttribute("playsinline", "true");
+        video.setAttribute("webkit-playsinline", "true");
+        video.srcObject = activeStream;
+
+        await new Promise((resolve) => {
+          if (video.readyState >= 1) return resolve();
+          video.onloadedmetadata = () => resolve();
+          setTimeout(resolve, 1500);
+        });
+
+        await video.play();
+
+        if (!video.videoWidth) {
+          setStatus(
+            "⚠️ La cámara se abrió sin señal de video en el WebView. Usa '📁 Subir / Tomar Foto Directa' para tomar la foto con la cámara nativa.",
+            "err"
+          );
+          return;
+        }
+
+        setStatus("Enfoca la etiqueta QR, código de barras o placa SBN y pulsa 🎯 Capturar.", "ok");
+      } catch (err) {
+        stopCamera();
+        const reason = err && err.name ? ` (${err.name})` : "";
+        setStatus(
+          `⚠️ No se pudo abrir la cámara en vivo${reason}. Usa el botón '📁 Subir / Tomar Foto Directa'.`,
+          "err"
+        );
+      }
+    });
+
+    captureBtn.addEventListener("click", () => {
+      if (!video.videoWidth || !video.videoHeight) {
+        setStatus("⚠️ Espera un momento a que la cámara termine de enfocar.", "err");
+        return;
+      }
+      const maxDim = 1280;
+      const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
+      const b64 = dataUrl.split(",")[1];
+      analyzeImageBase64(b64, "image/jpeg");
+    });
+
+    uploadBtn.addEventListener("click", () => {
+      fileInput.value = "";
+      fileInput.click();
+    });
+
+    fileInput.addEventListener("change", () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const parts = result.split(",");
+        if (parts.length < 2) return;
+        const mime = file.type && /^image\/(jpeg|png|webp)$/.test(file.type)
+          ? file.type
+          : "image/jpeg";
+        analyzeImageBase64(parts[1], mime);
+      };
+      reader.readAsDataURL(file);
+    });
+  </script>
+</body>
+</html>

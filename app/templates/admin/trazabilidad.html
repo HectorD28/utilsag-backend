@@ -1,0 +1,98 @@
+{% extends "admin/base.html" %}
+
+{% block topbar_cta %}
+<button type="button" class="btn btn-lime" onclick="openFallbackModal()">
+  + Registrar traslado manual
+</button>
+{% endblock %}
+
+{% block content %}
+<section class="grid-2-equal">
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Historial de movimientos</h2>
+        <p class="panel-sub">Registro oficial de traslados realizados por el equipo de soporte</p>
+      </div>
+      <span class="badge badge-green">🛡️ Auditoría activa</span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Asiento</th>
+            <th>Activo</th>
+            <th>Ruta</th>
+            <th>Canal</th>
+            <th>Fecha</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for h in history %}
+          <tr>
+            <td><span class="code-chip">#{{ h.asiento_id }}</span></td>
+            <td>
+              <strong>{{ h.activo_codigo }}</strong>
+              <div style="font-size:0.75rem; color:#718087;">{{ h.motivo }}</div>
+            </td>
+            <td>{{ h.lab_origen }} → <strong>{{ h.lab_destino }}</strong></td>
+            <td>
+              {% if h.origen_canal == 'FALLBACK_WEB' %}
+                <span class="badge badge-amber">Panel Web</span>
+              {% elif 'TELEGRAM' in h.origen_canal %}
+                <span class="badge badge-lime">Bot Telegram</span>
+              {% else %}
+                <span class="badge badge-blue">Gestión interna</span>
+              {% endif %}
+            </td>
+            <td style="color:#718087; white-space:nowrap;">{{ h.fecha_str }}</td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="5" style="text-align:center; color:#718087; padding:24px;">
+              Sin movimientos registrados todavía.
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div style="display:flex; flex-direction:column; gap:16px;">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Resumen de control</h2>
+          <p class="panel-sub">Indicadores de seguimiento operativo</p>
+        </div>
+        <span class="badge badge-dark">Verificado</span>
+      </div>
+
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:14px;">
+        <div class="kpi-card" style="padding:14px;">
+          <div class="kpi-label">Movimientos</div>
+          <div class="kpi-value" style="font-size:1.45rem;">{{ forense.movimientos }}</div>
+        </div>
+        <div class="kpi-card" style="padding:14px;">
+          <div class="kpi-label">Bajas técnicas</div>
+          <div class="kpi-value" style="font-size:1.45rem;">{{ forense.bajas }}</div>
+        </div>
+        <div class="kpi-card" style="padding:14px;">
+          <div class="kpi-label">Técnicos activos</div>
+          <div class="kpi-value" style="font-size:1.45rem;">{{ forense.tecnicos }}</div>
+        </div>
+        <div class="kpi-card" style="padding:14px;">
+          <div class="kpi-label">Registros de control</div>
+          <div class="kpi-value" style="font-size:1.45rem;">{{ forense.audit_logs }}</div>
+        </div>
+      </div>
+
+      <div class="flash ok" style="font-size:0.82rem;">
+        ✓ Integridad verificada — Cada movimiento queda respaldado con fecha, responsable y trazabilidad completa.
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}

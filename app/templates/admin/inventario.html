@@ -1,0 +1,94 @@
+{% extends "admin/base.html" %}
+
+{% block content %}
+<section class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Equipos</div>
+    <div class="kpi-value">{{ "{:,}".format(inv_kpis.equipos) }}</div>
+    <div class="kpi-foot"><span class="dot blue"></span> PCs y activos principales</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Componentes</div>
+    <div class="kpi-value">{{ "{:,}".format(inv_kpis.componentes) }}</div>
+    <div class="kpi-foot"><span class="dot lime"></span> Piezas y periféricos</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Stock crítico</div>
+    <div class="kpi-value">{{ inv_kpis.stock_critico }}</div>
+    <div class="kpi-foot"><span class="dot red"></span> Categorías ≤ 3 en Almacén</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">En stock sin asignar</div>
+    <div class="kpi-value">{{ "{:,}".format(inv_kpis.en_stock) }}</div>
+    <div class="kpi-foot"><span class="dot green"></span> Disponibles para traslado</div>
+  </div>
+</section>
+
+<section class="panel">
+  <form class="filter-bar" method="get" action="/admin/inventario" style="margin-bottom:16px;">
+    <input type="text" name="q" value="{{ filters.q }}" placeholder="Buscar CMP-XXXXX, PC-ALU-XXX, SBN o descripción..." style="flex:1; min-width:220px;" />
+    <select name="lab_id">
+      <option value="">Todos los laboratorios</option>
+      {% for lab in all_labs %}
+      <option value="{{ lab.id }}" {% if filters.lab_id == lab.id %}selected{% endif %}>{{ lab.nombre }}</option>
+      {% endfor %}
+    </select>
+    <select name="estado">
+      <option value="">Todos los estados</option>
+      <option value="INSTALADO" {% if filters.estado == 'INSTALADO' %}selected{% endif %}>INSTALADO</option>
+      <option value="EN_STOCK" {% if filters.estado == 'EN_STOCK' %}selected{% endif %}>EN_STOCK</option>
+      <option value="DEFECTUOSO" {% if filters.estado == 'DEFECTUOSO' %}selected{% endif %}>DEFECTUOSO</option>
+      <option value="DADO_DE_BAJA" {% if filters.estado == 'DADO_DE_BAJA' %}selected{% endif %}>DADO_DE_BAJA</option>
+    </select>
+    <button type="submit" class="btn btn-dark">Filtrar</button>
+    <a href="/admin/inventario" class="btn btn-outline">Limpiar</a>
+  </form>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Código</th>
+          <th>Tipo</th>
+          <th>Descripción</th>
+          <th>Ubicación</th>
+          <th>Equipo asignado</th>
+          <th>Estado</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in items %}
+        <tr>
+          <td>
+            <span class="code-chip">{{ row.codigo }}</span>
+            {% if row.sbn %}<div style="font-size:0.74rem; color:#718087;">SBN: {{ row.sbn }}</div>{% endif %}
+          </td>
+          <td><strong>{{ row.tipo }}</strong></td>
+          <td>{{ row.descripcion }}</td>
+          <td>{{ row.laboratorio }}</td>
+          <td>{% if row.equipo %}<span class="code-chip">{{ row.equipo }}</span>{% else %}<span style="color:#718087;">Sin asignar</span>{% endif %}</td>
+          <td>
+            {% if row.estado == 'EN_STOCK' %}
+              <span class="badge badge-green">EN_STOCK</span>
+            {% elif row.estado == 'INSTALADO' %}
+              <span class="badge badge-blue">INSTALADO</span>
+            {% elif row.estado == 'DEFECTUOSO' %}
+              <span class="badge badge-amber">DEFECTUOSO</span>
+            {% else %}
+              <span class="badge badge-red">{{ row.estado }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="6" style="text-align:center; color:#718087; padding:24px;">
+            No se encontraron activos con los filtros aplicados.
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+

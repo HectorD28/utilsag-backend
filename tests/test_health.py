@@ -10,3 +10,11 @@ async def test_health_check() -> None:
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
+
+async def test_system_health_check() -> None:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api/v1/system/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
